@@ -27,7 +27,9 @@ export class AwsApiClient {
   private baseUrl: string;
 
   constructor(baseUrl?: string) {
-    this.baseUrl = baseUrl || import.meta.env.VITE_API_BASE_URL || 'https://api.drishti-emergency.local/dev';
+    // Check for Vercel service binding BACKEND_URL in runtime functions, then Vite env VITE_API_BASE_URL, defaulting to /api public path
+    const runtimeBindingUrl = typeof process !== 'undefined' && process?.env?.BACKEND_URL ? process.env.BACKEND_URL : undefined;
+    this.baseUrl = baseUrl || import.meta.env.VITE_API_BASE_URL || runtimeBindingUrl || '/api';
     // Remove trailing slash
     if (this.baseUrl.endsWith('/')) {
       this.baseUrl = this.baseUrl.slice(0, -1);

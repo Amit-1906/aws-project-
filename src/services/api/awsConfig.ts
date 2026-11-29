@@ -41,7 +41,7 @@ export const AWS_CONFIG: AWSConfig = {
     identityPoolId: import.meta.env.VITE_AWS_COGNITO_IDENTITY_POOL_ID || 'ap-south-1:demo-identity-pool'
   },
   apiGateway: {
-    baseUrl: import.meta.env.VITE_API_GATEWAY_URL || 'https://api.drishti-emergency.local/v1',
+    baseUrl: import.meta.env.VITE_API_GATEWAY_URL || import.meta.env.VITE_API_BASE_URL || '/api',
     incidentsEndpoint: '/incidents',
     routingEndpoint: '/routes/evaluate',
     weatherEndpoint: '/weather/telemetry',
