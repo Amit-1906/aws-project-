@@ -1,0 +1,595 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  DRISHTI - AI-Powered Urban Flood Intelligence Platform
+  Production Serverless Backend Architecture (IIT Bombay Hackathon)
+  Security, Least-Privilege IAM & Cost-Audited Specification
+
+Globals:
+  Function:
+    Timeout: 15
+    MemorySize: 256
+    Runtime: python3.12
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref DrishtiIncidentsTable
+        ALERTS_TABLE_NAME: !Ref DrishtiAlertsTable
+        BUCKET_NAME: !Ref DrishtiEvidenceBucket
+        MAX_UPLOAD_SIZE_BYTES: '5242880' # 5 MB
+        ALLOWED_ORIGIN: !Ref AllowedOrigin
+        COGNITO_USER_POOL_ID: !Ref DrishtiUserPool
+        LOG_LEVEL: INFO
+        ALLOW_MOCK_AUTH: 'false'
+  Api:
+    Cors:
+      AllowMethods: "'GET,POST,PATCH,PUT,OPTIONS'"
+      AllowHeaders: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token,X-Drishti-Challenge-Token'"
+      AllowOrigin: !Sub "'${AllowedOrigin}'"
+    TracingEnabled: true
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment target environment.
+
+  AllowedOrigin:
+    Type: String
+    Default: '*'
+    Description: Allowed origin for CORS headers (e.g. 'https://drishti.iitb.ac.in' or 'http://localhost:5173'). In production, lock to the specific frontend origin.
+
+  MonthlyBudgetLimitUSD:
+    Type: Number
+    Default: 10.00
+    Description: Maximum target monthly budget in USD before trigger alerts.
+
+  BudgetNotificationEmail:
+    Type: String
+    Description: Required email address for receiving AWS Cost Budget threshold alerts (e.g. ops@drishti.org).
+    AllowedPattern: '^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$'
+    ConstraintDescription: Must be a valid email address.
+
+Resources:
+  # ============================================================================
+  # 1. COGNITO USER POOL & AUTHENTICATION
+  # ============================================================================
+  DrishtiUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub drishti-user-pool-${Environment}
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+      Schema:
+        - Name: email
+          AttributeDataType: String
+          Mutable: false
+          Required: true
+        - Name: name
+          AttributeDataType: String
+          Mutable: true
+          Required: false
+        - Name: role
+          AttributeDataType: String
+          Mutable: true
+          Required: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  DrishtiUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub drishti-web-client-${Environment}
+      UserPoolId: !Ref DrishtiUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  DrishtiRespondersGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Responders
+      Description: Authorized Emergency Responders with operational status privileges
+      UserPoolId: !Ref DrishtiUserPool
+      Precedence: 1
+
+  # ============================================================================
+  # 2. AMAZON S3 PRIVATE EVIDENCE BUCKET (STRICT PUBLIC BLOCK & CORS)
+  # ============================================================================
+  DrishtiEvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub drishti-evidence-${AWS::AccountId}-${AWS::Region}-${Environment}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - PUT
+              - GET
+              - HEAD
+            AllowedOrigins:
+              - !Ref AllowedOrigin
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+          - Id: TransitionToIA
+            Status: Enabled
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+
+  # ============================================================================
+  # 3. AMAZON DYNAMODB INCIDENTS TABLE
+  # ============================================================================
+  DrishtiIncidentsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub DrishtiIncidents-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: incidentId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: category
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: incidentId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusCreatedAtIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: CategoryCreatedAtIndex
+          KeySchema:
+            - AttributeName: category
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  DrishtiAlertsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub DrishtiAlerts-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      TimeToLiveSpecification:
+        AttributeName: expiresAt
+        Enabled: true
+      AttributeDefinitions:
+        - AttributeName: alertId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: alertId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusCreatedAtIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: createdAt
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  # ============================================================================
+  # 4. API GATEWAY REST API (THROTTLED & COGNITO INTEGRATED)
+  # ============================================================================
+  DrishtiApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: !Ref Environment
+      EndpointConfiguration: REGIONAL
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          ThrottlingRateLimit: 100
+          ThrottlingBurstLimit: 200
+          MetricsEnabled: true
+          DataTraceEnabled: false
+      Auth:
+        DefaultAuthorizer: NONE
+        Authorizers:
+          CognitoAuthorizer:
+            UserPoolArn: !GetAtt DrishtiUserPool.Arn
+            Identity:
+              Header: Authorization
+
+  # ============================================================================
+  # 5. LAMBDA FUNCTIONS (LEAST-PRIVILEGE IAM POLICIES)
+  # ============================================================================
+
+  # --- A. Health Check Function ---
+  HealthCheckFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/health/
+      Handler: app.lambda_handler
+      Description: API health check endpoint
+      Events:
+        HealthGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /health
+            Method: GET
+
+  HealthCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${HealthCheckFunction}
+      RetentionInDays: 14
+
+  # --- B. Generate Upload URL Function ---
+  GenerateUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/generate_upload_url/
+      Handler: app.lambda_handler
+      Description: Validates image metadata and generates short-lived S3 pre-signed PUT URL
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "arn:aws:s3:::drishti-evidence-${AWS::AccountId}-${AWS::Region}-${Environment}/evidence/*"
+      Events:
+        UploadUrlPost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /incidents/upload-url
+            Method: POST
+
+  GenerateUploadUrlLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${GenerateUploadUrlFunction}
+      RetentionInDays: 14
+
+  # --- C. Create Incident Function ---
+  CreateIncidentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/create_incident/
+      Handler: app.lambda_handler
+      Description: Ingests new emergency reports, validates payload and verifies S3 evidence
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+              Resource: !GetAtt DrishtiIncidentsTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub "${DrishtiIncidentsTable.Arn}/index/CategoryCreatedAtIndex"
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:HeadObject
+              Resource: !Sub "arn:aws:s3:::drishti-evidence-${AWS::AccountId}-${AWS::Region}-${Environment}/evidence/*"
+      Events:
+        IncidentPost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /incidents
+            Method: POST
+
+  CreateIncidentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${CreateIncidentFunction}
+      RetentionInDays: 14
+
+  # --- D. List Incidents Function ---
+  ListIncidentsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/list_incidents/
+      Handler: app.lambda_handler
+      Description: Queries and filters incidents with pagination, severity, category, and date parameters
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+                - dynamodb:Query
+              Resource:
+                - !GetAtt DrishtiIncidentsTable.Arn
+                - !Sub "${DrishtiIncidentsTable.Arn}/index/*"
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:aws:s3:::drishti-evidence-${AWS::AccountId}-${AWS::Region}-${Environment}/evidence/*"
+      Events:
+        IncidentsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /incidents
+            Method: GET
+
+  ListIncidentsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ListIncidentsFunction}
+      RetentionInDays: 14
+
+  # --- E. Get Incident Function ---
+  GetIncidentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/get_incident/
+      Handler: app.lambda_handler
+      Description: Retrieves complete incident record by ID including audit trail
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+              Resource: !GetAtt DrishtiIncidentsTable.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "arn:aws:s3:::drishti-evidence-${AWS::AccountId}-${AWS::Region}-${Environment}/evidence/*"
+      Events:
+        IncidentGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /incidents/{incidentId}
+            Method: GET
+
+  GetIncidentLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${GetIncidentFunction}
+      RetentionInDays: 14
+
+  # --- F. Update Incident Status Function (Cognito Protected) ---
+  UpdateIncidentStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/update_incident/
+      Handler: app.lambda_handler
+      Description: Updates incident status and verification; restricted to authorized responders
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+              Resource: !GetAtt DrishtiIncidentsTable.Arn
+      Events:
+        StatusPatch:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /incidents/{incidentId}/status
+            Method: PATCH
+            Auth:
+              Authorizer: CognitoAuthorizer
+
+  UpdateIncidentStatusLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${UpdateIncidentStatusFunction}
+      RetentionInDays: 14
+
+  # --- G. Analyze Route Function ---
+  AnalyzeRouteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/analyze_route/
+      Handler: app.lambda_handler
+      Description: Evaluates navigation trajectories against active flood hazards and road closures
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub "${DrishtiIncidentsTable.Arn}/index/StatusCreatedAtIndex"
+            - Effect: Allow
+              Action:
+                - dynamodb:Scan
+              Resource: !GetAtt DrishtiIncidentsTable.Arn
+      Events:
+        AnalyzeRoutePost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /routes/analyze
+            Method: POST
+
+  AnalyzeRouteLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AnalyzeRouteFunction}
+      RetentionInDays: 14
+
+  # --- H. Emergency Alerts Function ---
+  AlertsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/alerts/
+      Handler: app.lambda_handler
+      Description: Emergency alerts service (listing, nearby proximity filtering, responder publishing and acknowledging)
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:Scan
+              Resource: !GetAtt DrishtiAlertsTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:Query
+              Resource: !Sub "${DrishtiAlertsTable.Arn}/index/StatusCreatedAtIndex"
+      Events:
+        AlertsGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /alerts
+            Method: GET
+        AlertsNearbyGet:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /alerts/nearby
+            Method: GET
+        AlertsPost:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /alerts
+            Method: POST
+            Auth:
+              Authorizer: CognitoAuthorizer
+        AlertsAcknowledgePatch:
+          Type: Api
+          Properties:
+            RestApiId: !Ref DrishtiApi
+            Path: /alerts/{alertId}/acknowledge
+            Method: PATCH
+
+  AlertsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AlertsFunction}
+      RetentionInDays: 14
+
+  # ============================================================================
+  # 6. AWS COST BUDGET & THRESHOLD ALERTS
+  # ============================================================================
+  DrishtiMonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub drishti-monthly-spend-${Environment}
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetLimitUSD
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetNotificationEmail
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetNotificationEmail
+
+# ==============================================================================
+# CLOUDFORMATION OUTPUTS
+# ==============================================================================
+Outputs:
+  ApiBaseUrl:
+    Description: Base URL for DRISHTI REST API Gateway stage
+    Value: !Sub https://${DrishtiApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+    Export:
+      Name: !Sub Drishti-ApiBaseUrl-${Environment}
+
+  EvidenceBucketName:
+    Description: Private Amazon S3 Bucket for flood evidence photographs
+    Value: !Ref DrishtiEvidenceBucket
+    Export:
+      Name: !Sub Drishti-EvidenceBucket-${Environment}
+
+  IncidentsTableName:
+    Description: Amazon DynamoDB Table name for emergency incidents
+    Value: !Ref DrishtiIncidentsTable
+    Export:
+      Name: !Sub Drishti-IncidentsTable-${Environment}
+
+  AlertsTableName:
+    Description: Amazon DynamoDB Table name for emergency alerts
+    Value: !Ref DrishtiAlertsTable
+    Export:
+      Name: !Sub Drishti-AlertsTable-${Environment}
+
+  CognitoUserPoolId:
+    Description: Amazon Cognito User Pool ID for DRISHTI responder accounts
+    Value: !Ref DrishtiUserPool
+    Export:
+      Name: !Sub Drishti-UserPoolId-${Environment}
+
+  CognitoClientId:
+    Description: Amazon Cognito App Client ID for frontend authentication
+    Value: !Ref DrishtiUserPoolClient
+    Export:
+      Name: !Sub Drishti-ClientId-${Environment}
+
+  AwsRegion:
+    Description: Deployed AWS Region
+    Value: !Ref AWS::Region

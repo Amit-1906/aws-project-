@@ -1,0 +1,104 @@
+{
+  "Version": "2012-10-17",
+  "Comment": "DRISHTI Least-Privilege Lambda Execution Policies",
+  "Roles": {
+    "GenerateUploadUrlFunctionRole": {
+      "Statement": [
+        {
+          "Sid": "AllowS3EvidencePutObjectOnly",
+          "Effect": "Allow",
+          "Action": [
+            "s3:PutObject"
+          ],
+          "Resource": "arn:aws:s3:::drishti-evidence-${AccountId}-${Region}-${Environment}/evidence/*"
+        }
+      ]
+    },
+    "CreateIncidentFunctionRole": {
+      "Statement": [
+        {
+          "Sid": "AllowDynamoDBPutItemOnly",
+          "Effect": "Allow",
+          "Action": [
+            "dynamodb:PutItem"
+          ],
+          "Resource": "arn:aws:dynamodb:${Region}:${AccountId}:table/DrishtiIncidents-${Environment}"
+        },
+        {
+          "Sid": "AllowDuplicateDetectionGSIQuery",
+          "Effect": "Allow",
+          "Action": [
+            "dynamodb:Query"
+          ],
+          "Resource": "arn:aws:dynamodb:${Region}:${AccountId}:table/DrishtiIncidents-${Environment}/index/CategoryCreatedAtIndex"
+        },
+        {
+          "Sid": "AllowS3EvidenceVerificationRead",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject",
+            "s3:HeadObject"
+          ],
+          "Resource": "arn:aws:s3:::drishti-evidence-${AccountId}-${Region}-${Environment}/evidence/*"
+        }
+      ]
+    },
+    "ListIncidentsFunctionRole": {
+      "Statement": [
+        {
+          "Sid": "AllowDynamoDBScanAndGSIQuery",
+          "Effect": "Allow",
+          "Action": [
+            "dynamodb:Scan",
+            "dynamodb:Query"
+          ],
+          "Resource": [
+            "arn:aws:dynamodb:${Region}:${AccountId}:table/DrishtiIncidents-${Environment}",
+            "arn:aws:dynamodb:${Region}:${AccountId}:table/DrishtiIncidents-${Environment}/index/*"
+          ]
+        },
+        {
+          "Sid": "AllowS3EvidenceReadForPresignedUrls",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject"
+          ],
+          "Resource": "arn:aws:s3:::drishti-evidence-${AccountId}-${Region}-${Environment}/evidence/*"
+        }
+      ]
+    },
+    "GetIncidentFunctionRole": {
+      "Statement": [
+        {
+          "Sid": "AllowDynamoDBGetItemOnly",
+          "Effect": "Allow",
+          "Action": [
+            "dynamodb:GetItem"
+          ],
+          "Resource": "arn:aws:dynamodb:${Region}:${AccountId}:table/DrishtiIncidents-${Environment}"
+        },
+        {
+          "Sid": "AllowS3EvidenceReadForPresignedUrls",
+          "Effect": "Allow",
+          "Action": [
+            "s3:GetObject"
+          ],
+          "Resource": "arn:aws:s3:::drishti-evidence-${AccountId}-${Region}-${Environment}/evidence/*"
+        }
+      ]
+    },
+    "UpdateIncidentStatusFunctionRole": {
+      "Statement": [
+        {
+          "Sid": "AllowDynamoDBGetAndUpdateOnly",
+          "Effect": "Allow",
+          "Action": [
+            "dynamodb:GetItem",
+            "dynamodb:UpdateItem"
+          ],
+          "Resource": "arn:aws:dynamodb:${Region}:${AccountId}:table/DrishtiIncidents-${Environment}"
+        }
+      ]
+    }
+  }
+}
